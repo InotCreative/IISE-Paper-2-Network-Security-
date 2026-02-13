@@ -1,0 +1,68 @@
+# Attack Specialist Detection - Configuration Template
+# This file contains all configurable parameters for the training pipeline
+
+# Experiment metadata
+experiment_name: attack_specialist
+attack_type: DoS  # One of: Fuzzers, Analysis, Backdoor, DoS, Exploits, Generic, Reconnaissance, Shellcode, Worms
+
+# Random seed for reproducibility
+random_state: 42
+
+# Data paths
+train_path: data/train.csv
+test_path: data/test.csv
+label_column: attack_cat
+
+# Output configuration
+output_dir: results
+save_models: true
+save_predictions: true
+save_feature_selection: true
+
+# Preprocessing configuration
+preprocessing:
+  n_neighbors: 5  # KNN imputer neighbors
+  handle_unknown: use_encoded_value  # How to handle unseen categories
+  unknown_value: -1  # Value for unseen categories
+
+# Feature selection configuration
+feature_selection:
+  n_features: 20  # Number of features to select per fold
+  methods:
+    - anova
+    - mutual_info
+    - rfe_rf
+    - rfe_sgd
+  internal_val_size: 0.2  # Internal validation split size
+
+# SMOTE configuration
+smote:
+  imbalance_threshold: 20.0  # Ratio threshold for applying SMOTE
+  k_neighbors: 5  # Number of neighbors for SMOTE
+
+# Cross-validation configuration
+cross_validation:
+  n_splits: 5  # Number of CV folds
+  shuffle: true  # Whether to shuffle before splitting
+
+# Model configuration
+models:
+  models:
+    - xgboost
+    - extra_trees
+    - random_forest
+    - gradient_boosting
+  hyperparameter_tuning: true  # Whether to perform grid search
+  cv_folds_for_tuning: 3  # CV folds for hyperparameter tuning
+
+# Ensemble configuration
+ensemble:
+  meta_learner: logistic_regression  # Meta-learner type
+  meta_learner_max_iter: 1000  # Max iterations for meta-learner
+
+# Logging configuration
+logging:
+  level: INFO  # Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)
+  format: '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+  log_to_file: true  # Whether to log to file
+  log_file: training.log  # Log file name
