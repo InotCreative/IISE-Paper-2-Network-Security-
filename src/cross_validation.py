@@ -8,8 +8,10 @@ All operations maintain strict data isolation to prevent leakage.
 """
 
 import numpy as np
-from typing import Dict, Any, Tuple, Optional
-from sklearn.model_selection import StratifiedKFold
+from typing import Dict, Any, List, Tuple, Optional
+from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import f1_score as sklearn_f1_score
 
 from .preprocessing import PreprocessingPipeline
 from .feature_selection import FoldAwareFeatureSelector
@@ -37,10 +39,11 @@ class CrossValidationOrchestrator:
         self,
         model_name: str,
         n_splits: int = 10,
-        n_features: int = 20,
+        n_features: Optional[int] = 20,
         smote_threshold: float = 20.0,
         random_state: int = 42,
-        categorical_columns: Optional[list] = None
+        categorical_columns: Optional[list] = None,
+        feature_candidates: Optional[List[int]] = None
     ):
         """
         Initialize the cross-validation orchestrator.
@@ -48,10 +51,13 @@ class CrossValidationOrchestrator:
         Args:
             model_name: Name of the model to train ('xgboost', 'random_forest', etc.)
             n_splits: Number of CV folds (default: 10)
-            n_features: Number of features to select per fold
+            n_features: Number of features to select per fold. If None and
+                        feature_candidates is provided, k is determined per fold.
             smote_threshold: Imbalance ratio threshold for SMOTE application
             random_state: Random seed for reproducibility
             categorical_columns: List of categorical column names for preprocessing
+            feature_candidates: List of candidate k values for per-fold k-search.
+                                Only used when n_features is None.
         """
         self.model_name = model_name
         self.n_splits = n_splits
@@ -59,6 +65,8 @@ class CrossValidationOrchestrator:
         self.smote_threshold = smote_threshold
         self.random_state = random_state
         self.categorical_columns = categorical_columns or []
+        self.feature_candidates = feature_candidates
+        self.auto_k = (n_features is None and feature_candidates is not None)
         
         # Initialize components
         self.cv_splitter = StratifiedKFold(
@@ -67,7 +75,7 @@ class CrossValidationOrchestrator:
             random_state=random_state
         )
         self.feature_selector = FoldAwareFeatureSelector(
-            n_features=n_features,
+            n_features=n_features or 20,  # placeholder if auto_k
             random_state=random_state
         )
         self.smote_handler = FoldAwareSMOTE(
@@ -77,7 +85,7 @@ class CrossValidationOrchestrator:
         self.grid_search = FoldIsolatedGridSearchCV(
             model_name=model_name,
             cv=5,
-            scoring='accuracy'
+            scoring='f1'
         )
         
         # Storage for results
@@ -87,6 +95,72 @@ class CrossValidationOrchestrator:
         self.fold_preprocessors = {}
         self.fold_metrics = {}
         
+    def _determine_fold_k(
+        self,
+        fold_idx: int,
+        X_train_np: np.ndarray,
+        y_train_fold: np.ndarray
+    ) -> int:
+        """
+        Determine optimal feature count k for this fold using only its training data.
+        
+        Uses an 80/20 holdout within the fold's training data, tries each candidate k,
+        and picks the best with a 0.5% diminishing-returns threshold.
+        
+        Args:
+            fold_idx: Index of the current fold
+            X_train_np: Preprocessed training features for this fold
+            y_train_fold: Training labels for this fold
+            
+        Returns:
+            Optimal k for this fold
+        """
+        IMPROVEMENT_THRESHOLD = 0.005  # 0.5%
+        
+        # Inner 80/20 split for k-search
+        X_inner_train, X_inner_val, y_inner_train, y_inner_val = train_test_split(
+            X_train_np, y_train_fold,
+            test_size=0.2,
+            random_state=self.random_state + fold_idx,
+            stratify=y_train_fold
+        )
+        
+        best_k = self.feature_candidates[0]
+        best_f1 = 0.0
+        
+        for k in self.feature_candidates:
+            if k > X_inner_train.shape[1]:
+                continue
+            
+            # Select k features using consensus on inner training data
+            temp_selector = FoldAwareFeatureSelector(
+                n_features=k,
+                random_state=self.random_state + fold_idx
+            )
+            temp_selector.fit_fold(0, X_inner_train, y_inner_train)
+            X_train_sel = temp_selector.transform_fold(0, X_inner_train)
+            X_val_sel = temp_selector.transform_fold(0, X_inner_val)
+            
+            # Train RF and evaluate using F1 (consistent scoring)
+            clf = RandomForestClassifier(
+                n_estimators=100,
+                random_state=self.random_state,
+                n_jobs=-1
+            )
+            clf.fit(X_train_sel, y_inner_train)
+            val_f1 = sklearn_f1_score(y_inner_val, clf.predict(X_val_sel), zero_division=0)
+            
+            # Diminishing returns check
+            improvement = val_f1 - best_f1
+            if improvement > IMPROVEMENT_THRESHOLD:
+                best_f1 = val_f1
+                best_k = k
+            elif improvement > 0 and improvement <= IMPROVEMENT_THRESHOLD:
+                pass  # diminishing returns, keep current best_k
+        
+        print(f"    Fold {fold_idx}: optimal k={best_k} (val_f1={best_f1:.4f})")
+        return best_k
+    
     def _process_fold(
         self,
         fold_idx: int,
@@ -133,11 +207,18 @@ class CrossValidationOrchestrator:
         X_train_np = X_train_processed.values if hasattr(X_train_processed, 'values') else X_train_processed
         X_val_np = X_val_processed.values if hasattr(X_val_processed, 'values') else X_val_processed
         
-        # Step 2: Feature selection (fit on training, transform both)
+        # Step 2a: Determine optimal k for this fold (if auto_k)
+        fold_k = None
+        if self.auto_k:
+            fold_k = self._determine_fold_k(fold_idx, X_train_np, y_train_fold)
+            fold_info['fold_optimal_k'] = fold_k
+        
+        # Step 2b: Feature selection (fit on training, transform both)
         selected_features = self.feature_selector.fit_fold(
             fold_idx,
             X_train_np,
-            y_train_fold
+            y_train_fold,
+            n_features_override=fold_k
         )
         X_train_selected = self.feature_selector.transform_fold(fold_idx, X_train_np)
         X_val_selected = self.feature_selector.transform_fold(fold_idx, X_val_np)

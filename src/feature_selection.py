@@ -274,6 +274,8 @@ class ConsensusFeatureSelector:
         Returns:
             Validation accuracy score
         """
+        from sklearn.metrics import f1_score
+        
         # Rank features on internal training data
         feature_ranking = ranker.rank_features(X_train, y_train)
         
@@ -291,8 +293,9 @@ class ConsensusFeatureSelector:
         )
         clf.fit(X_train[:, selected_indices], y_train)
         
-        # Evaluate on validation set
-        score = clf.score(X_val[:, selected_indices], y_val)
+        # Evaluate on validation set using F1 (consistent with all other scoring)
+        y_val_pred = clf.predict(X_val[:, selected_indices])
+        score = f1_score(y_val, y_val_pred, zero_division=0)
         return score
     
     def _compute_method_weights(
@@ -448,7 +451,8 @@ class FoldAwareFeatureSelector:
         self,
         fold_idx: int,
         X_train_fold: np.ndarray,
-        y_train_fold: np.ndarray
+        y_train_fold: np.ndarray,
+        n_features_override: int = None
     ) -> np.ndarray:
         """
         Run feature selection for a specific fold using only that fold's training data.
@@ -457,17 +461,32 @@ class FoldAwareFeatureSelector:
             fold_idx: Index of the current fold
             X_train_fold: Training features for this fold (validation data excluded)
             y_train_fold: Training labels for this fold (validation data excluded)
+            n_features_override: If provided, use this k instead of self.n_features.
+                                 This supports per-fold optimal k determination.
             
         Returns:
             Array of selected feature indices for this fold
         """
-        # Create rankers
-        rankers = self._create_rankers()
+        k = n_features_override if n_features_override is not None else self.n_features
         
-        # Create consensus selector
+        # Create rankers with the effective k
+        rankers = [
+            ANOVAFStatisticRanker(),
+            MutualInformationRanker(random_state=self.random_state),
+            RFERandomForestRanker(
+                n_features_to_select=k,
+                random_state=self.random_state
+            ),
+            RFESGDRanker(
+                n_features_to_select=k,
+                random_state=self.random_state
+            )
+        ]
+        
+        # Create consensus selector with (possibly overridden) k
         selector = ConsensusFeatureSelector(
             rankers=rankers,
-            n_features=self.n_features,
+            n_features=k,
             validation_split=self.validation_split,
             random_state=self.random_state + fold_idx  # Different seed per fold
         )

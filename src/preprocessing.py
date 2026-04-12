@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from typing import Optional, Dict, Any, List
 from sklearn.impute import KNNImputer
-from sklearn.preprocessing import LabelEncoder, OneHotEncoder
+from sklearn.preprocessing import LabelEncoder, OneHotEncoder, StandardScaler
 
 
 class LeakageSafeKNNImputer:
@@ -87,6 +87,64 @@ class LeakageSafeKNNImputer:
             
         Returns:
             Imputed training data
+        """
+        return self.fit(X).transform(X)
+
+
+class LeakageSafeStandardScaler:
+    """
+    StandardScaler wrapper that fits only on training data.
+    
+    Ensures scaling parameters (mean, std) are learned from training data only
+    and applied unchanged to validation and test data.
+    """
+    
+    def __init__(self):
+        """Initialize the scaler."""
+        self.scaler: Optional[StandardScaler] = None
+        self.is_fitted = False
+        
+    def fit(self, X: np.ndarray) -> 'LeakageSafeStandardScaler':
+        """
+        Fit the scaler on training data only.
+        
+        Args:
+            X: Training data array
+            
+        Returns:
+            self
+        """
+        self.scaler = StandardScaler()
+        self.scaler.fit(X)
+        self.is_fitted = True
+        return self
+        
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        """
+        Apply the fitted scaler to data.
+        
+        Args:
+            X: Data to scale
+            
+        Returns:
+            Scaled data
+            
+        Raises:
+            ValueError: If scaler has not been fitted
+        """
+        if not self.is_fitted:
+            raise ValueError("Scaler must be fitted before transform")
+        return self.scaler.transform(X)
+        
+    def fit_transform(self, X: np.ndarray) -> np.ndarray:
+        """
+        Fit on training data and transform it.
+        
+        Args:
+            X: Training data
+            
+        Returns:
+            Scaled training data
         """
         return self.fit(X).transform(X)
 
@@ -253,6 +311,7 @@ class PreprocessingPipeline:
     def __init__(self):
         """Initialize the preprocessing pipeline."""
         self.imputer: Optional[LeakageSafeKNNImputer] = None
+        self.scaler: Optional[LeakageSafeStandardScaler] = None
         self.label_encoders: Dict[str, LeakageSafeLabelEncoder] = {}
         self.onehot_encoders: Dict[str, LeakageSafeOneHotEncoder] = {}
         self.categorical_columns: List[str] = []
@@ -289,12 +348,22 @@ class PreprocessingPipeline:
         self.categorical_columns = categorical_columns
         self.numerical_columns = [col for col in X.columns if col not in categorical_columns]
         
-        # Fit imputer on numerical columns
+        # Fit scaler on numerical columns (before imputation for better KNN distances)
         if self.numerical_columns:
             print(f"  Preprocessing: {len(self.numerical_columns)} numerical columns, {len(self.categorical_columns)} categorical columns")
+            self.scaler = LeakageSafeStandardScaler()
+            self.scaler.fit(np.nan_to_num(X[self.numerical_columns].values, nan=0.0))
+            
+            # Fit imputer on scaled numerical columns
             imputer_kwargs = imputer_kwargs or {}
             self.imputer = LeakageSafeKNNImputer(**imputer_kwargs)
-            self.imputer.fit(X[self.numerical_columns].values)
+            scaled_numerics = self.scaler.transform(
+                np.nan_to_num(X[self.numerical_columns].values, nan=0.0)
+            )
+            # Restore NaN positions for imputer fitting
+            nan_mask = np.isnan(X[self.numerical_columns].values)
+            scaled_numerics[nan_mask] = np.nan
+            self.imputer.fit(scaled_numerics)
         
         # Fit encoders on categorical columns
         for col in self.categorical_columns:
@@ -328,11 +397,15 @@ class PreprocessingPipeline:
             
         X_transformed = X.copy()
         
-        # Apply imputation to numerical columns
-        if self.imputer is not None and self.numerical_columns:
-            X_transformed[self.numerical_columns] = self.imputer.transform(
-                X[self.numerical_columns].values
-            )
+        # Apply scaling then imputation to numerical columns
+        if self.scaler is not None and self.imputer is not None and self.numerical_columns:
+            raw_numerics = X[self.numerical_columns].values
+            scaled = self.scaler.transform(np.nan_to_num(raw_numerics, nan=0.0))
+            # Restore NaN positions for imputer
+            nan_mask = np.isnan(raw_numerics)
+            scaled[nan_mask] = np.nan
+            imputed = self.imputer.transform(scaled)
+            X_transformed[self.numerical_columns] = imputed
         
         # Apply encoding to categorical columns
         for col in self.categorical_columns:

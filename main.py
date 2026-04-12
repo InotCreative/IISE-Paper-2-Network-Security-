@@ -25,7 +25,6 @@ warnings.filterwarnings('ignore', category=ConvergenceWarning)
 from src.data_loader import DataLoader, filter_for_binary_classification, ATTACK_CATEGORIES
 from src.ensemble import StackedEnsemble
 from src.evaluation import generate_diagnostic_report, print_diagnostic_report
-from src.optimal_features import determine_optimal_features
 
 
 def parse_arguments():
@@ -386,32 +385,15 @@ def main():
     
     print(f"Detected categorical columns: {categorical_columns}")
     
-    # Determine optimal feature count if not specified
-    if args.n_features is None:
-        optimal_k, search_results = determine_optimal_features(
-            X_train,
-            y_train,
-            feature_candidates=args.feature_candidates,
-            random_state=args.random_state,
-            categorical_columns=categorical_columns
-        )
-        n_features = optimal_k
-        
-        # Save search results
-        search_results_path = output_dir / 'reports' / 'feature_search_results.json'
-        search_results_serializable = {
-            str(k): {'val_accuracy': float(v['val_accuracy'])}
-            for k, v in search_results.items()
-        }
-        with open(search_results_path, 'w') as f:
-            json.dump({
-                'optimal_k': optimal_k,
-                'search_results': search_results_serializable
-            }, f, indent=2)
-        print(f"Feature search results saved to: {search_results_path}\n")
-    else:
+    # Determine feature count configuration
+    if args.n_features is not None:
         n_features = args.n_features
+        feature_candidates = None
         print(f"Using specified feature count: {n_features}\n")
+    else:
+        n_features = None
+        feature_candidates = args.feature_candidates or list(range(6, 50, 4))
+        print(f"Per-fold optimal k-search with candidates: {feature_candidates}\n")
     
     # Train stacked ensemble
     ensemble = StackedEnsemble(
@@ -420,7 +402,8 @@ def main():
         n_features=n_features,
         smote_threshold=args.smote_threshold,
         random_state=args.random_state,
-        categorical_columns=categorical_columns
+        categorical_columns=categorical_columns,
+        feature_candidates=feature_candidates
     )
     
     ensemble.fit(X_train, y_train)

@@ -9,7 +9,7 @@ import numpy as np
 from typing import Tuple, Dict, List
 from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import f1_score
 
 from .preprocessing import PreprocessingPipeline
 from .feature_selection import FoldAwareFeatureSelector
@@ -40,8 +40,8 @@ class OptimalFeatureCounter:
             categorical_columns: List of categorical column names
         """
         if feature_candidates is None:
-            # Default: 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50
-            feature_candidates = list(range(6, 51, 4))
+            # Default: 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46
+            feature_candidates = list(range(6, 50, 4))
         
         self.feature_candidates = feature_candidates
         self.random_state = random_state
@@ -123,7 +123,7 @@ class OptimalFeatureCounter:
         
         # Grid search over feature counts
         best_k = None
-        best_accuracy = -1
+        best_f1 = -1
         IMPROVEMENT_THRESHOLD = 0.005  # 0.5% minimum improvement for diminishing returns
         
         for k in self.feature_candidates:
@@ -151,35 +151,31 @@ class OptimalFeatureCounter:
             )
             clf.fit(X_train_selected, y_internal_train)
             
-            # Evaluate on validation set
+            # Evaluate on validation set using F1 (consistent scoring)
             y_val_pred = clf.predict(X_val_selected)
-            val_accuracy = accuracy_score(y_internal_val, y_val_pred)
+            val_f1 = f1_score(y_internal_val, y_val_pred, zero_division=0)
             
             # Store results
             self.search_results[k] = {
-                'val_accuracy': val_accuracy,
+                'val_f1': val_f1,
                 'selected_features': selected_features
             }
             
-            print(f"k={k:2d}: Validation Accuracy = {val_accuracy:.4f}")
+            print(f"k={k:2d}: Validation F1 = {val_f1:.4f}")
             
             # Check for diminishing returns
-            improvement = val_accuracy - best_accuracy
+            improvement = val_f1 - best_f1
             if improvement > IMPROVEMENT_THRESHOLD:
-                best_accuracy = val_accuracy
+                best_f1 = val_f1
                 best_k = k
             elif improvement > 0 and improvement <= IMPROVEMENT_THRESHOLD:
                 print(f"  → Diminishing returns (Δ={improvement:.4f}), keeping k={best_k}")
-            elif improvement > 0:
-                # Still update if improvement is positive but below threshold
-                best_accuracy = val_accuracy
-                best_k = k
         
         self.optimal_k = best_k
         
         print("\n" + "="*60)
         print(f"OPTIMAL FEATURE COUNT: k = {self.optimal_k}")
-        print(f"Best Validation Accuracy: {best_accuracy:.4f}")
+        print(f"Best Validation F1: {best_f1:.4f}")
         print("="*60 + "\n")
         
         return self.optimal_k
@@ -225,14 +221,14 @@ class OptimalFeatureCounter:
             return
         
         k_values = sorted(self.search_results.keys())
-        accuracies = [self.search_results[k]['val_accuracy'] for k in k_values]
+        accuracies = [self.search_results[k]['val_f1'] for k in k_values]
         
         plt.figure(figsize=(10, 6))
         plt.plot(k_values, accuracies, 'o-', linewidth=2, markersize=8)
         plt.axvline(self.optimal_k, color='r', linestyle='--', 
                    label=f'Optimal k={self.optimal_k}')
         plt.xlabel('Number of Features (k)', fontsize=12)
-        plt.ylabel('Validation Accuracy', fontsize=12)
+        plt.ylabel('Validation F1', fontsize=12)
         plt.title('Optimal Feature Count Determination', fontsize=14)
         plt.grid(True, alpha=0.3)
         plt.legend()

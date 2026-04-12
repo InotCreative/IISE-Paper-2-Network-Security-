@@ -206,24 +206,29 @@ class FullTrainingSetRetrainer:
     
     def __init__(
         self,
-        n_features: int = 20,
+        n_features: Optional[int] = 20,
         smote_threshold: float = 20.0,
         random_state: int = 42,
-        categorical_columns: Optional[List[str]] = None
+        categorical_columns: Optional[List[str]] = None,
+        feature_candidates: Optional[List[int]] = None
     ):
         """
         Initialize the retrainer.
         
         Args:
-            n_features: Number of features to select
+            n_features: Number of features to select. If None and feature_candidates
+                        is provided, k is determined on the full training set.
             smote_threshold: Imbalance ratio threshold for SMOTE
             random_state: Random seed for reproducibility
             categorical_columns: List of categorical column names
+            feature_candidates: List of candidate k values for k-search.
         """
         self.n_features = n_features
         self.smote_threshold = smote_threshold
         self.random_state = random_state
         self.categorical_columns = categorical_columns or []
+        self.feature_candidates = feature_candidates
+        self.auto_k = (n_features is None and feature_candidates is not None)
         
         # Storage for retrained components
         self.retrained_models: Dict[str, Any] = {}
@@ -231,6 +236,7 @@ class FullTrainingSetRetrainer:
         self.feature_selector: Optional[FoldAwareFeatureSelector] = None
         self.selected_features: Optional[np.ndarray] = None
         self.smote_applied: bool = False
+        self.determined_k: Optional[int] = None
     
     def retrain_model(
         self,
@@ -272,8 +278,21 @@ class FullTrainingSetRetrainer:
         
         # Step 2: Feature selection (fit on full training set)
         if self.feature_selector is None:
+            # Determine k if auto mode
+            k = self.n_features
+            if self.auto_k:
+                from .optimal_features import OptimalFeatureCounter
+                counter = OptimalFeatureCounter(
+                    feature_candidates=self.feature_candidates,
+                    random_state=self.random_state,
+                    categorical_columns=self.categorical_columns
+                )
+                k = counter.find_optimal_k(X_np, y_train)
+                self.determined_k = k
+                print(f"  Retrainer determined k={k} on full training set")
+            
             self.feature_selector = FoldAwareFeatureSelector(
-                n_features=self.n_features,
+                n_features=k,
                 random_state=self.random_state
             )
             # Use fold_idx=0 for full training set
@@ -360,10 +379,11 @@ class StackedEnsemble:
         self,
         model_names: List[str],
         n_splits: int = 10,
-        n_features: int = 20,
+        n_features: Optional[int] = 20,
         smote_threshold: float = 20.0,
         random_state: int = 42,
-        categorical_columns: Optional[List[str]] = None
+        categorical_columns: Optional[List[str]] = None,
+        feature_candidates: Optional[List[int]] = None
     ):
         """
         Initialize the stacked ensemble.
@@ -371,10 +391,13 @@ class StackedEnsemble:
         Args:
             model_names: List of base model names to use
             n_splits: Number of CV folds
-            n_features: Number of features to select
+            n_features: Number of features to select. If None and feature_candidates
+                        is provided, k is determined per fold.
             smote_threshold: Imbalance ratio threshold for SMOTE
             random_state: Random seed for reproducibility
             categorical_columns: List of categorical column names
+            feature_candidates: List of candidate k values for per-fold k-search.
+                                Only used when n_features is None.
         """
         self.model_names = model_names
         self.n_splits = n_splits
@@ -382,6 +405,7 @@ class StackedEnsemble:
         self.smote_threshold = smote_threshold
         self.random_state = random_state
         self.categorical_columns = categorical_columns or []
+        self.feature_candidates = feature_candidates
         
         # Components
         self.cv_orchestrators: Dict[str, CrossValidationOrchestrator] = {}
@@ -391,7 +415,8 @@ class StackedEnsemble:
             n_features=n_features,
             smote_threshold=smote_threshold,
             random_state=random_state,
-            categorical_columns=categorical_columns
+            categorical_columns=categorical_columns,
+            feature_candidates=feature_candidates
         )
         
         # Results storage
@@ -424,7 +449,11 @@ class StackedEnsemble:
         print(f"{'='*60}")
         print(f"Base models: {', '.join(self.model_names)}")
         print(f"CV folds: {self.n_splits}")
-        print(f"Features per fold: {self.n_features}")
+        if self.n_features is not None:
+            print(f"Features per fold: {self.n_features} (fixed)")
+        else:
+            print(f"Features per fold: auto (per-fold k-search)")
+        print(f"Scoring: F1")
         print(f"{'='*60}\n")
         
         # Step 1: Run cross-validation for each base model
@@ -439,7 +468,8 @@ class StackedEnsemble:
                 n_features=self.n_features,
                 smote_threshold=self.smote_threshold,
                 random_state=self.random_state,
-                categorical_columns=self.categorical_columns
+                categorical_columns=self.categorical_columns,
+                feature_candidates=self.feature_candidates
             )
             
             cv_results = orchestrator.run_cross_validation(X_train, y_train)
@@ -480,9 +510,48 @@ class StackedEnsemble:
         for model_name in self.model_names:
             print(f"Retraining {model_name}...")
             
-            # Get best hyperparameters from first fold (as representative)
+            # Select the most frequently chosen full hyperparameter configuration
+            # across all outer folds. Ties broken by highest mean inner-CV F1.
             orchestrator = self.cv_orchestrators[model_name]
-            best_params = orchestrator.get_fold_metrics(0).get('best_params', None)
+            all_fold_metrics = orchestrator.get_all_fold_metrics()
+            
+            # Collect (params_tuple, inner_cv_f1) from all folds
+            from collections import Counter
+            config_records = []  # list of (params_frozen, inner_f1, params_dict)
+            for fold_idx, metrics in all_fold_metrics.items():
+                params = metrics.get('best_params', None)
+                inner_f1 = metrics.get('best_cv_score', 0.0)  # GridSearchCV best_score_
+                if params is not None:
+                    # Freeze the dict into a hashable tuple for counting
+                    frozen = tuple(sorted((k, str(v)) for k, v in params.items()))
+                    config_records.append((frozen, inner_f1, params))
+            
+            if config_records:
+                # Count occurrences of each full configuration
+                config_counts = Counter(r[0] for r in config_records)
+                max_count = config_counts.most_common(1)[0][1]
+                
+                # Among configs with max count, pick the one with highest mean inner-CV F1
+                candidates = [r for r in config_records if config_counts[r[0]] == max_count]
+                # Group by config and compute mean F1
+                from collections import defaultdict
+                config_f1s = defaultdict(list)
+                for frozen, f1_val, params_dict in candidates:
+                    config_f1s[frozen].append((f1_val, params_dict))
+                
+                best_config = None
+                best_mean_f1 = -1.0
+                for frozen, entries in config_f1s.items():
+                    mean_f1 = sum(e[0] for e in entries) / len(entries)
+                    if mean_f1 > best_mean_f1:
+                        best_mean_f1 = mean_f1
+                        best_config = entries[0][1]  # original params dict
+                
+                best_params = best_config
+                print(f"  Selected full config (appeared {max_count}x across {len(config_records)} folds)")
+            else:
+                best_params = None
+                print(f"  No tuned params available, using defaults")
             
             self.retrainer.retrain_model(
                 model_name,

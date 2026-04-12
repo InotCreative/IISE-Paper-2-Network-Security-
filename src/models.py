@@ -7,6 +7,7 @@ for the ensemble learning system.
 
 from typing import Dict, Any, List, Tuple
 from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.metrics import make_scorer, f1_score
 from sklearn.ensemble import (
     ExtraTreesClassifier,
     RandomForestClassifier,
@@ -35,7 +36,8 @@ class SklearnCatBoostClassifier(BaseEstimator, ClassifierMixin):
             learning_rate=self.learning_rate,
             l2_leaf_reg=self.l2_leaf_reg,
             random_state=self.random_state,
-            verbose=self.verbose
+            verbose=self.verbose,
+            allow_writing_files=False
         )
         self._model.fit(X, y)
         self.classes_ = self._model.classes_
@@ -164,7 +166,7 @@ class FoldIsolatedGridSearchCV:
         self,
         model_name: str,
         cv: int = 5,
-        scoring: str = 'accuracy',
+        scoring: str = 'f1',
         n_jobs: int = -1
     ):
         """
@@ -178,7 +180,12 @@ class FoldIsolatedGridSearchCV:
         """
         self.model_name = model_name
         self.cv = cv
-        self.scoring = scoring
+        # Use make_scorer with zero_division=0 to suppress warnings
+        # when a model predicts all one class during inner CV
+        if scoring == 'f1':
+            self.scoring = make_scorer(f1_score, zero_division=0)
+        else:
+            self.scoring = scoring
         self.n_jobs = n_jobs
         self.best_params_per_fold_ = {}
         self.best_scores_per_fold_ = {}
